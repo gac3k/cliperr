@@ -4,9 +4,10 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    env,
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
-    net::Shutdown,
+    net::{Ipv4Addr, Shutdown, SocketAddr, UdpSocket},
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
@@ -31,12 +32,23 @@ const PING: Duration = Duration::from_secs(5);
 /// A link that delivered nothing for this long is dead, whatever ssh thinks.
 const TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Where daemons announce themselves to the local network.
+const DISCOVERY_PORT: u16 = 47823;
+const BEACON: Duration = Duration::from_secs(5);
+/// A daemon not heard for this long has left the network.
+const GONE: Duration = Duration::from_secs(20);
+/// Bounds of the pause between ssh attempts to a found daemon that fail.
+const RETRY: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(300);
+
 pub struct Daemon {
     cfg: RwLock<Config>,
     config_error: Mutex<Option<String>>,
     links: Mutex<Vec<Arc<Link>>>,
     /// Last connection problem per configured host.
     problems: Mutex<BTreeMap<String, String>>,
+    /// Daemons heard on the local network, by name.
+    found: Mutex<BTreeMap<String, Found>>,
     /// Hash of the clip last seen on or put on the local clipboard.
     last_clip: Mutex<u64>,
     /// Bumped when the peer list changes; connectors of older generations exit.
@@ -44,11 +56,47 @@ pub struct Daemon {
     on_change: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
+/// A daemon heard on the local network.
+struct Found {
+    /// `user@address`, what we dial.
+    dest: String,
+    seen: Instant,
+    /// A dial to it is in progress, or the link that came of it is up.
+    busy: bool,
+    retry_at: Instant,
+    retry_in: Duration,
+    problem: Option<String>,
+}
+
+/// The announcement: `cliperr1`, the daemon's name and the user to ssh in as.
+fn beacon(name: &str, user: &str) -> String {
+    format!("cliperr1\n{name}\n{user}")
+}
+
+/// Anyone on the network can send one, so nothing in it is trusted: the
+/// name is only displayed, and the user becomes part of an ssh destination.
+fn parse_beacon(datagram: &[u8]) -> Option<(String, String)> {
+    let mut lines = std::str::from_utf8(datagram).ok()?.split('\n');
+    if lines.next()? != "cliperr1" {
+        return None;
+    }
+    let (name, user) = (lines.next()?, lines.next()?);
+    let name_ok = !name.is_empty() && name.len() <= 64 && !name.chars().any(char::is_control);
+    let user_ok = !user.is_empty()
+        && user.len() <= 32
+        && !user.starts_with('-')
+        && user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    (name_ok && user_ok).then(|| (name.to_owned(), user.to_owned()))
+}
+
 /// An established connection to a peer, in either direction.
 struct Link {
     /// The peer's name, known once it said hello.
     name: OnceLock<String>,
-    /// The configured host this link was dialled to; `None` for incoming.
+    /// What this link was dialled to, a configured host or a found
+    /// `user@address`; `None` for incoming.
     host: Option<String>,
     tx: Mutex<Box<dyn Write + Send>>,
     kill: Box<dyn Fn() + Send + Sync>,
@@ -270,6 +318,7 @@ impl Daemon {
             config_error: Mutex::new(config_error),
             links: Mutex::default(),
             problems: Mutex::default(),
+            found: Mutex::default(),
             last_clip: Mutex::new(0),
             generation: AtomicU64::new(0),
             on_change: OnceLock::new(),
@@ -287,6 +336,8 @@ impl Daemon {
         });
         let d = daemon.clone();
         thread::spawn(move || clipboard::watch(|clip, concealed| d.local_clip(clip, concealed)));
+        let d = daemon.clone();
+        thread::spawn(move || d.discover());
         let d = daemon.clone();
         thread::spawn(move || {
             let modified = || fs::metadata(config::path()).and_then(|m| m.modified()).ok();
@@ -322,6 +373,8 @@ impl Daemon {
         let cfg = self.cfg();
         let links = self.links.lock().unwrap();
         let problems = self.problems.lock().unwrap();
+        let found = self.found.lock().unwrap();
+        let configured = |host: &str| cfg.peers.iter().any(|p| p.enabled && p.host == host);
         let mut peers = Vec::new();
         let mut missing = false;
         if let Some(e) = &*self.config_error.lock().unwrap() {
@@ -344,8 +397,20 @@ impl Daemon {
             };
             peers.push(format!("{}: {state}", peer.host));
         }
-        for link in links.iter().filter(|l| l.host.is_none()) {
-            peers.push(format!("{}: connected (incoming)", link.name()));
+        for link in links.iter() {
+            match &link.host {
+                Some(host) if configured(host) => {}
+                Some(_) => peers.push(format!("{}: connected (found on the network)", link.name())),
+                None => peers.push(format!("{}: connected (incoming)", link.name())),
+            }
+        }
+        // Found but not connected: usually ssh does not trust it yet. Not
+        // counted as missing, it may well be someone else's machine.
+        for (name, f) in found.iter() {
+            if !links.iter().any(|l| l.name() == name) {
+                let state = f.problem.as_deref().unwrap_or("connecting…");
+                peers.push(format!("{name}: found at {}, {state}", f.dest));
+            }
         }
         let level = match (cfg.enabled, links.is_empty(), missing) {
             (false, ..) => Level::Paused,
@@ -401,6 +466,152 @@ impl Daemon {
             self.problems.lock().unwrap().clear();
             self.start_connectors();
         }
+        if old.discovery && !new.discovery {
+            self.found.lock().unwrap().clear();
+            let kept = |host: &str| new.peers.iter().any(|p| p.enabled && p.host == host);
+            for link in self.links.lock().unwrap().iter() {
+                if link.host.as_deref().is_some_and(|host| !kept(host)) {
+                    link.close();
+                }
+            }
+        }
+        self.changed();
+    }
+
+    /// Announces this daemon on the local network and dials the ones it
+    /// hears. Runs for the life of the daemon, idle while switched off.
+    fn discover(self: Arc<Self>) {
+        loop {
+            if !self.cfg().discovery {
+                thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+            let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT)).and_then(|s| {
+                s.set_broadcast(true)?;
+                s.set_read_timeout(Some(Duration::from_secs(1)))?;
+                Ok(s)
+            });
+            let socket = match socket {
+                Ok(socket) => socket,
+                Err(e) => {
+                    eprintln!("cliperr: discovery: cannot listen on UDP {DISCOVERY_PORT}: {e}");
+                    thread::sleep(Duration::from_secs(30));
+                    continue;
+                }
+            };
+            let mut announced: Option<Instant> = None;
+            while self.cfg().discovery {
+                if announced.is_none_or(|at| at.elapsed() >= BEACON) {
+                    announced = Some(Instant::now());
+                    // ponytail: the limited broadcast leaves through the
+                    // default interface only; walk getifaddrs if machines
+                    // on a second network ever need to find each other.
+                    if let Ok(user) = env::var("USER") {
+                        let hello = beacon(&self.cfg().name(), &user);
+                        if let Err(e) =
+                            socket.send_to(hello.as_bytes(), (Ipv4Addr::BROADCAST, DISCOVERY_PORT))
+                        {
+                            eprintln!("cliperr: discovery: cannot announce: {e}");
+                        }
+                    }
+                    let mut found = self.found.lock().unwrap();
+                    let before = found.len();
+                    found.retain(|_, f| f.busy || f.seen.elapsed() < GONE);
+                    let left = found.len() != before;
+                    drop(found);
+                    if left {
+                        self.changed();
+                    }
+                }
+                let mut datagram = [0u8; 512];
+                if let Ok((len, SocketAddr::V4(from))) = socket.recv_from(&mut datagram) {
+                    self.heard(&datagram[..len], *from.ip());
+                }
+            }
+        }
+    }
+
+    /// Another daemon announced itself from `from`.
+    fn heard(self: &Arc<Self>, datagram: &[u8], from: Ipv4Addr) {
+        let Some((name, user)) = parse_beacon(datagram) else {
+            return;
+        };
+        // Our own broadcast comes back too. Routable senders are ignored:
+        // this is for the local network only.
+        if name == self.cfg().name() || !(from.is_private() || from.is_link_local()) {
+            return;
+        }
+        let dest = format!("{user}@{from}");
+        let linked = self.links.lock().unwrap().iter().any(|l| l.name() == name);
+        let now = Instant::now();
+        let mut found = self.found.lock().unwrap();
+        let known = found.contains_key(&name);
+        let f = found.entry(name.clone()).or_insert_with(|| Found {
+            dest: dest.clone(),
+            seen: now,
+            busy: false,
+            retry_at: now,
+            retry_in: RETRY,
+            problem: None,
+        });
+        f.seen = now;
+        if f.dest != dest {
+            // It moved to another address or user; start over.
+            (f.dest, f.retry_at, f.retry_in, f.problem) = (dest.clone(), now, RETRY, None);
+        }
+        let dial = !linked && !f.busy && now >= f.retry_at;
+        f.busy |= dial;
+        drop(found);
+        if dial {
+            let d = self.clone();
+            thread::spawn(move || d.dial_found(name, dest));
+        }
+        if !known {
+            self.changed();
+        }
+    }
+
+    /// One ssh attempt to a found daemon; stays for as long as the link does.
+    fn dial_found(self: Arc<Self>, name: String, dest: String) {
+        let linked = || self.links.lock().unwrap().iter().any(|l| l.name() == name);
+        // Both ends hear each other at about the same time. The one with
+        // the larger name lets the other go first, so that there is usually
+        // one link between them rather than two.
+        if self.cfg().name() > name {
+            thread::sleep(Duration::from_secs(2));
+        }
+        let started = Instant::now();
+        let problem = (!linked()).then(|| self.dial(&dest, "cliperr", true));
+        if let Some(problem) = &problem {
+            eprintln!("cliperr: {name} ({dest}): {problem}");
+        }
+        if let Some(f) = self.found.lock().unwrap().get_mut(&name) {
+            f.busy = false;
+            match problem {
+                // The other end connected to us in the meantime.
+                None => {}
+                // A link that had been up: try again soon.
+                Some(_) if started.elapsed() > Duration::from_secs(60) => {
+                    (f.retry_in, f.problem) = (RETRY, None);
+                    f.retry_at = Instant::now() + RETRY;
+                }
+                // Not let in. Back off, a machine that does not want us
+                // should not see an ssh attempt every few seconds.
+                Some(problem) => {
+                    f.retry_in = (f.retry_in * 2).min(RETRY_MAX);
+                    f.retry_at = Instant::now() + f.retry_in;
+                    f.problem = Some(
+                        if problem.contains("Host key verification failed")
+                            || problem.contains("host key is known")
+                        {
+                            format!("not trusted yet, run `ssh {dest}` once to accept its host key")
+                        } else {
+                            problem
+                        },
+                    );
+                }
+            }
+        }
         self.changed();
     }
 
@@ -426,7 +637,7 @@ impl Daemon {
         let mut delay = 1;
         while self.current(generation) {
             let started = Instant::now();
-            let problem = self.dial(&peer);
+            let problem = self.dial(&peer.host, &peer.remote_command, false);
             if !self.current(generation) {
                 break;
             }
@@ -451,8 +662,11 @@ impl Daemon {
         }
     }
 
-    /// Runs one ssh link to its end and says why it ended.
-    fn dial(self: &Arc<Self>, peer: &Peer) -> String {
+    /// Runs one ssh link to its end and says why it ended. `strict` is for
+    /// destinations taken from the network rather than from the config:
+    /// whatever the user's ssh settings say about unknown host keys, such a
+    /// host is only talked to when its key is already known.
+    fn dial(self: &Arc<Self>, dest: &str, remote_command: &str, strict: bool) -> String {
         let child = Command::new("ssh")
             .args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
             .args([
@@ -460,9 +674,13 @@ impl Daemon {
                 "ServerAliveInterval=10",
                 "-o",
                 "ServerAliveCountMax=3",
-                "--",
             ])
-            .args([&peer.host, &peer.remote_command, "bridge"])
+            .args(if strict {
+                &["-o", "StrictHostKeyChecking=yes"][..]
+            } else {
+                &[]
+            })
+            .args(["--", dest, remote_command, "bridge"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -494,7 +712,7 @@ impl Daemon {
             Box::new(rx),
             Box::new(tx),
             Box::new(kill),
-            Some(peer.host.clone()),
+            Some(dest.to_owned()),
             None,
         );
         let _ = child.lock().unwrap().wait();
@@ -885,6 +1103,29 @@ pub fn control(request: &Msg) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beacons_are_checked() {
+        let parsed = |s: &str| parse_beacon(s.as_bytes());
+        assert_eq!(
+            parsed(&beacon("Dom's Mac", "dom.g_1")),
+            Some(("Dom's Mac".into(), "dom.g_1".into()))
+        );
+        for bad in [
+            "",
+            "cliperr2\npc\ndom",
+            "cliperr1\npc",
+            "cliperr1\n\ndom",
+            "cliperr1\npc\n",
+            "cliperr1\npc\n-oProxyCommand=x",
+            "cliperr1\npc\ndom@evil",
+            "cliperr1\npc\ndom host",
+            "cliperr1\np\tc\ndom",
+        ] {
+            assert_eq!(parsed(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_beacon(&[0xff, 0xfe]), None);
+    }
 
     #[test]
     fn received_paths_stay_inside_the_target() {

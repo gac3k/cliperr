@@ -22,6 +22,9 @@ pub struct Config {
     /// Where files from `cliperr send` land.
     pub download_dir: String,
     pub notifications: bool,
+    /// Announce this daemon on the local network and connect to others
+    /// heard there, as long as ssh already trusts their host key.
+    pub discovery: bool,
     pub peers: Vec<Peer>,
 }
 
@@ -49,6 +52,7 @@ impl Default for Config {
             max_size_mb: 100,
             download_dir: "~/Downloads".into(),
             notifications: true,
+            discovery: true,
             peers: Vec::new(),
         }
     }

@@ -149,6 +149,12 @@ impl eframe::App for Settings {
                 if ui.button("Add peer").clicked() {
                     cfg.peers.push(Peer::default());
                 }
+                ui.add_space(4.0);
+                ui.checkbox(&mut cfg.discovery, "Find peers on the local network")
+                    .on_hover_text(
+                        "Announces this machine and connects over SSH to others running cliperr, \
+                         but only to ones whose host key SSH already knows",
+                    );
 
                 ui.add_space(10.0);
                 ui.separator();
