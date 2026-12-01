@@ -3,6 +3,7 @@
   stdenv,
   rustPlatform,
   makeWrapper,
+  desktopToDarwinBundle,
   libGL,
   libnotify,
   libx11,
@@ -24,13 +25,24 @@ rustPlatform.buildRustPackage {
     fileset = lib.fileset.unions [
       ./Cargo.toml
       ./Cargo.lock
+      ./assets
       ./src
     ];
   };
 
   cargoLock.lockFile = ./Cargo.lock;
 
-  nativeBuildInputs = lib.optionals stdenv.hostPlatform.isLinux [ makeWrapper ];
+  # On macOS the hook turns the desktop entry and its icon into
+  # Applications/cliperr.app, so launchers find it there as well.
+  nativeBuildInputs =
+    lib.optionals stdenv.hostPlatform.isLinux [ makeWrapper ]
+    ++ lib.optionals stdenv.hostPlatform.isDarwin [ desktopToDarwinBundle ];
+
+  # The launcher entry opens the settings window.
+  postInstall = ''
+    install -Dm644 assets/cliperr.desktop -t $out/share/applications
+    install -Dm644 assets/cliperr.svg -t $out/share/icons/hicolor/scalable/apps
+  '';
 
   # Linux only. The settings window (winit, glutin) loads these with dlopen,
   # so nothing links against them and they have to be on the rpath. The

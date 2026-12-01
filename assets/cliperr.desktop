@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=cliperr
+GenericName=Clipboard Sync
+Comment=Clipboard and file sync between computers over SSH
+Exec=cliperr gui
+Icon=cliperr
+Terminal=false
+Categories=Utility;
+Keywords=clipboard;sync;ssh;files;

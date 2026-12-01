@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#74b0fb"/>
+      <stop offset="1" stop-color="#4263eb"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)"/>
+  <!-- The board and its clip. -->
+  <rect x="33" y="30" width="62" height="74" rx="9" fill="#fff"/>
+  <rect x="49" y="22" width="30" height="17" rx="6" fill="#26346b"/>
+  <!-- Two arrows chasing each other: sync. -->
+  <g fill="none" stroke="#4263eb" stroke-width="5.5">
+    <path d="M49.9 65.87A15 15 0 0 1 76.29 62.4"/>
+    <path d="M78.1 76.13A15 15 0 0 1 51.71 79.6"/>
+  </g>
+  <g fill="#4263eb">
+    <circle cx="49.9" cy="65.87" r="2.75"/>
+    <circle cx="78.1" cy="76.13" r="2.75"/>
+    <path d="M81.45 69.77 81.61 58.67 70.97 66.13z"/>
+    <path d="M46.54 72.23 46.39 83.33 57.03 75.87z"/>
+  </g>
+</svg>
