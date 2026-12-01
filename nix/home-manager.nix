@@ -1,0 +1,64 @@
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.services.cliperr;
+in
+{
+  options.services.cliperr = {
+    enable = lib.mkEnableOption "cliperr, clipboard and file sync between computers over SSH";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = pkgs.callPackage ../package.nix { };
+      defaultText = lib.literalExpression "pkgs.callPackage ../package.nix { }";
+      description = ''
+        The cliperr package. It also goes into the user profile: peers start
+        `cliperr bridge` here over SSH and expect to find it on the PATH.
+      '';
+    };
+  };
+
+  # Settings are not managed here on purpose. They live in
+  # ~/.config/cliperr/config.toml, which the settings window rewrites; a
+  # store symlink in its place would make it read-only.
+  config = lib.mkIf cfg.enable {
+    home.packages = [ cfg.package ];
+
+    systemd.user.services.cliperr = lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
+      Unit = {
+        Description = "cliperr clipboard and file sync";
+        # The clipboard and the tray both need the compositor's environment.
+        After = [ "graphical-session.target" ];
+        PartOf = [ "graphical-session.target" ];
+      };
+
+      Service = {
+        ExecStart = "${lib.getExe cfg.package} daemon";
+        # "Quit" in the tray menu exits 0 and stays quit until the next login.
+        Restart = "on-failure";
+        RestartSec = 5;
+      };
+
+      Install.WantedBy = [ "graphical-session.target" ];
+    };
+
+    launchd.agents.cliperr = lib.mkIf pkgs.stdenv.hostPlatform.isDarwin {
+      enable = true;
+      config = {
+        ProgramArguments = [
+          (lib.getExe cfg.package)
+          "daemon"
+        ];
+        RunAtLoad = true;
+        # "Quit" in the menu exits 0 and stays quit until the next login.
+        KeepAlive.SuccessfulExit = false;
+        ProcessType = "Interactive";
+        StandardErrorPath = "/tmp/cliperr.err.log";
+      };
+    };
+  };
+}
