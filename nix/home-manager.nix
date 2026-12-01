@@ -60,5 +60,22 @@ in
         StandardErrorPath = "/tmp/cliperr.err.log";
       };
     };
+
+    # Home Manager's linkApps puts apps into ~/Applications as symlinks into
+    # the store, and Spotlight does not index those, so neither the system
+    # app list nor launchers like Raycast would show cliperr. A real copy is
+    # indexed. Not needed when copyApps already copies every app.
+    home.activation.cliperrApp =
+      lib.mkIf (pkgs.stdenv.hostPlatform.isDarwin && !(config.targets.darwin.copyApps.enable or false))
+        (
+          lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+            app="$HOME/Applications/cliperr.app"
+            run mkdir -p "$HOME/Applications"
+            run rm -rf "$app"
+            run cp -R ${cfg.package}/Applications/cliperr.app "$app"
+            # Store files are read-only; the next run has to remove these.
+            run chmod -R u+w "$app"
+          ''
+        );
   };
 }
