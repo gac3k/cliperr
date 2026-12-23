@@ -38,49 +38,74 @@ Remote Login in System Settings > General > Sharing.
 - a system tray, if you want the icon (KDE, waybar, DankMaterialShell and
   others work; GNOME needs an extension for it).
 
-Install the packages:
-
-```sh
-# Debian, Ubuntu
-sudo apt install wl-clipboard libnotify-bin openssh-client
-# Fedora
-sudo dnf install wl-clipboard libnotify openssh-clients
-# Arch
-sudo pacman -S wl-clipboard libnotify openssh
-```
+The `.deb` and `.rpm` packages pull in `wl-clipboard`, `notify-send` and
+`ssh` for you.
 
 ## Install
 
-Prebuilt binaries are on the [releases page](https://github.com/gac3k/cliperr/releases).
+Packages for every release are on the
+[releases page](https://github.com/gac3k/cliperr/releases). The commands below
+always fetch the latest one.
 
 ### macOS
 
-The download is one binary for both Apple Silicon and Intel Macs.
+The installer works on both Apple Silicon and Intel Macs. It puts `cliperr`
+in `/usr/local/bin` and starts it at every login, right after installing too.
 
 ```sh
-curl -L https://github.com/gac3k/cliperr/releases/latest/download/cliperr-macos-universal.tar.gz | tar xz
-sudo mkdir -p /usr/local/bin
-sudo install -m 755 cliperr /usr/local/bin/
+curl -LO https://github.com/gac3k/cliperr/releases/latest/download/cliperr-macos.pkg
+sudo installer -pkg cliperr-macos.pkg -target /
 ```
 
-The binary is not signed. Downloading with `curl` as above avoids the
-Gatekeeper warning. If you downloaded it with a browser, run this once:
+The package is not signed. If you download it with a browser and double-click
+it, macOS refuses to open it. Go to System Settings > Privacy & Security and
+click "Open Anyway", or use the commands above.
+
+To uninstall:
 
 ```sh
-xattr -d com.apple.quarantine /usr/local/bin/cliperr
+launchctl bootout gui/$(id -u)/io.github.gac3k.cliperr
+sudo rm /usr/local/bin/cliperr /Library/LaunchAgents/io.github.gac3k.cliperr.plist
+sudo pkgutil --forget io.github.gac3k.cliperr
 ```
 
-### Linux
+### Debian, Ubuntu
 
-There are builds for x86_64 and aarch64. They need glibc 2.35 or newer
-(Ubuntu 22.04, Debian 13, Fedora 36 and later).
+```sh
+curl -LO https://github.com/gac3k/cliperr/releases/latest/download/cliperr-linux-$(dpkg --print-architecture).deb
+sudo apt install ./cliperr-linux-*.deb
+systemctl --user enable --now cliperr
+```
+
+### Fedora, openSUSE
+
+```sh
+sudo dnf install https://github.com/gac3k/cliperr/releases/latest/download/cliperr-linux-$(uname -m).rpm
+systemctl --user enable --now cliperr
+```
+
+On openSUSE, download the file and use `sudo zypper install ./cliperr-linux-*.rpm`.
+
+The last command starts cliperr now and at every login. It needs a session
+that starts `graphical-session.target`; most desktops do. With a compositor
+like Hyprland or Sway you can instead start `cliperr daemon` from its config
+file (for example `exec-once = cliperr daemon` in Hyprland).
+
+The Linux packages need glibc 2.35 or newer (Ubuntu 22.04, Debian 13,
+Fedora 36 and later). They exist for x86_64 and aarch64.
+
+### Other Linux distributions
+
+Install `wl-clipboard`, `libnotify` and `openssh` with your package manager
+first. Then:
 
 ```sh
 curl -L https://github.com/gac3k/cliperr/releases/latest/download/cliperr-linux-$(uname -m).tar.gz | tar xz
-sudo install -m 755 cliperr /usr/local/bin/
-# optional: an entry in your app launcher that opens the settings
-install -Dm 644 assets/cliperr.desktop -t ~/.local/share/applications
-install -Dm 644 assets/cliperr.svg -t ~/.local/share/icons/hicolor/scalable/apps
+sudo install -m 755 cliperr /usr/bin/
+sudo install -Dm 644 packaging/linux/cliperr.service -t /usr/lib/systemd/user
+sudo install -Dm 644 assets/cliperr.desktop -t /usr/share/applications
+sudo install -Dm 644 assets/cliperr.svg -t /usr/share/icons/hicolor/scalable/apps
+systemctl --user enable --now cliperr
 ```
 
 ### Nix
@@ -107,78 +132,12 @@ You need a recent stable Rust.
 cargo install --git https://github.com/gac3k/cliperr
 ```
 
-## Start it at login
+Then start `cliperr daemon` at login yourself, for example with the service
+file from `packaging/linux/` or the launchd agent from `packaging/macos/`
+(change the path to the binary in it).
 
-Skip this if you use the Home Manager module.
-
-### macOS
-
-Save this as `~/Library/LaunchAgents/cliperr.plist`:
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>cliperr</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/usr/local/bin/cliperr</string>
-    <string>daemon</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <dict>
-    <key>SuccessfulExit</key>
-    <false/>
-  </dict>
-  <key>ProcessType</key>
-  <string>Interactive</string>
-  <key>StandardErrorPath</key>
-  <string>/tmp/cliperr.err.log</string>
-</dict>
-</plist>
-```
-
-Then load it:
-
-```sh
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/cliperr.plist
-```
-
-### Linux
-
-Save this as `~/.config/systemd/user/cliperr.service`:
-
-```ini
-[Unit]
-Description=cliperr clipboard and file sync
-After=graphical-session.target
-PartOf=graphical-session.target
-
-[Service]
-ExecStart=/usr/local/bin/cliperr daemon
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=graphical-session.target
-```
-
-Then enable it:
-
-```sh
-systemctl --user enable --now cliperr
-```
-
-This needs a session that starts `graphical-session.target`; most desktops do.
-With a compositor like Hyprland or Sway you can instead start `cliperr daemon`
-from its config file (for example `exec-once = cliperr daemon` in Hyprland).
-
-"Quit" in the tray menu stops cliperr until you log in again. On either
-system it is restarted automatically if it crashes.
+"Quit" in the tray menu stops cliperr until you log in again. If it crashes,
+systemd or launchd restarts it.
 
 ## Set up
 
@@ -274,19 +233,28 @@ compositor config.
 
 ## Releasing
 
-1. Bump `version` in `Cargo.toml` and run `cargo build` so `Cargo.lock`
-   follows. The Nix package reads the version from `Cargo.toml`.
-2. Commit both files.
-3. Tag and push:
+Releases are made by [semantic-release](https://semantic-release.gitbook.io)
+from the commit messages, so there is nothing to do by hand. Write commits in
+the [Conventional Commits](https://www.conventionalcommits.org) format:
 
-   ```sh
-   git tag v0.2.0
-   git push origin main v0.2.0
-   ```
+- `fix: ...` makes a patch release (1.2.3 to 1.2.4);
+- `feat: ...` makes a minor release (1.2.3 to 1.3.0);
+- `feat!: ...`, or `BREAKING CHANGE:` in the commit body, makes a major
+  release (1.2.3 to 2.0.0);
+- `docs:`, `ci:`, `chore:`, `refactor:` and others don't make a release.
 
-The [release workflow](.github/workflows/release.yml) checks that the tag
-matches `Cargo.toml`, builds Linux x86_64, Linux aarch64 and a universal macOS
-binary, and publishes them with a `sha256sums.txt` file as a GitHub release.
+On every push to `main` the [release workflow](.github/workflows/release.yml)
+checks the commits since the last tag. If one of them calls for a release, it:
+
+1. sets the new version in `Cargo.toml` and `Cargo.lock` and commits that as
+   `chore(release): X.Y.Z` (the Nix package reads the version from there);
+2. tags the commit `vX.Y.Z` and creates a GitHub release with notes built from
+   the commits;
+3. builds the `.deb`, `.rpm` and `.tar.gz` files for Linux x86_64 and aarch64
+   and the macOS `.pkg`, and attaches them to the release.
+
+The release shows up a few minutes before its files do. Pull after a release,
+since the workflow pushes the version commit to `main`.
 
 ## License
 

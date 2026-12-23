@@ -1,0 +1,14 @@
+[Unit]
+Description=cliperr clipboard and file sync
+# The clipboard and the tray both need the compositor's environment.
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/cliperr daemon
+# "Quit" in the tray menu exits 0 and stays quit until the next login.
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

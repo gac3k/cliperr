@@ -1,0 +1,35 @@
+# Used by the release workflow: VERSION and ARCH (amd64, arm64) come from
+# the environment, and ./cliperr is the binary it just built.
+name: cliperr
+arch: ${ARCH}
+version: ${VERSION}
+maintainer: gac3k <gac3k@users.noreply.github.com>
+description: Clipboard and file sync between computers over SSH
+homepage: https://github.com/gac3k/cliperr
+license: MIT
+section: utils
+
+contents:
+  - src: ./cliperr
+    dst: /usr/bin/cliperr
+  - src: ./assets/cliperr.desktop
+    dst: /usr/share/applications/cliperr.desktop
+  - src: ./assets/cliperr.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/cliperr.svg
+  - src: ./packaging/linux/cliperr.service
+    dst: /usr/lib/systemd/user/cliperr.service
+
+# The libraries the settings window loads (Wayland, EGL, xkbcommon) are on
+# every Wayland desktop already, so only the tools cliperr runs are listed.
+overrides:
+  deb:
+    depends:
+      - wl-clipboard
+      - libnotify-bin
+      - openssh-client
+  # Files rather than package names: those differ between Fedora and openSUSE.
+  rpm:
+    depends:
+      - /usr/bin/wl-copy
+      - /usr/bin/notify-send
+      - /usr/bin/ssh

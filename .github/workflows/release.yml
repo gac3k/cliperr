@@ -1,52 +1,111 @@
 name: release
 
-# Push a tag like v0.2.0 (matching the version in Cargo.toml) to build the
-# binaries and publish them as a GitHub release.
+# Every push to main runs semantic-release. When the commits since the last
+# tag include a feat or fix (see "Releasing" in the README), it bumps the
+# version in Cargo.toml, tags it, creates the GitHub release, and the build
+# jobs attach the packages to it.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
-  build:
+  release:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.semantic.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+
+      # For `cargo update` when the version is bumped.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - id: semantic
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >
+          npx --yes
+          -p semantic-release@26
+          -p @semantic-release/exec@8
+          -p @semantic-release/git@12
+          semantic-release
+
+  linux:
+    needs: release
+    if: needs.release.outputs.version != ''
     strategy:
       matrix:
         include:
           # The oldest Ubuntu runner: binaries need at least its glibc (2.35),
           # so building there keeps them working on older distributions.
           - os: ubuntu-22.04
-            name: linux-x86_64
+            arch: x86_64
+            goarch: amd64
           - os: ubuntu-22.04-arm
-            name: linux-aarch64
-          # One universal binary for Apple Silicon and Intel Macs.
-          - os: macos-latest
-            name: macos-universal
+            arch: aarch64
+            goarch: arm64
     runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      ARCH: ${{ matrix.goarch }}
+      NFPM_VERSION: 2.49.2
     steps:
       - uses: actions/checkout@v7
-
-      - name: Check that the tag matches Cargo.toml
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
-            exit 1
-          fi
+        with:
+          ref: v${{ needs.release.outputs.version }}
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
-      - name: Build (Linux)
-        if: runner.os == 'Linux'
+      - name: Build
         run: |
           cargo build --release --locked
           cp target/release/cliperr cliperr
 
-      - name: Build (macOS)
-        if: runner.os == 'macOS'
+      - name: Package
+        run: |
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_${{ matrix.goarch == 'amd64' && 'x86_64' || 'arm64' }}.tar.gz" | tar xz nfpm
+          ./nfpm pkg -f packaging/nfpm.yaml -p deb -t cliperr-linux-${{ matrix.goarch }}.deb
+          ./nfpm pkg -f packaging/nfpm.yaml -p rpm -t cliperr-linux-${{ matrix.arch }}.rpm
+          tar czf cliperr-linux-${{ matrix.arch }}.tar.gz cliperr assets packaging/linux/cliperr.service
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release upload "v$VERSION" --clobber
+          cliperr-linux-${{ matrix.goarch }}.deb
+          cliperr-linux-${{ matrix.arch }}.rpm
+          cliperr-linux-${{ matrix.arch }}.tar.gz
+
+  macos:
+    needs: release
+    if: needs.release.outputs.version != ''
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: v${{ needs.release.outputs.version }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      # One universal binary for Apple Silicon and Intel Macs.
+      - name: Build
         run: |
           cargo build --release --locked --target aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin
@@ -54,29 +113,19 @@ jobs:
             target/aarch64-apple-darwin/release/cliperr \
             target/x86_64-apple-darwin/release/cliperr
 
-      - run: tar czf cliperr-${{ matrix.name }}.tar.gz cliperr assets
+      - name: Package
+        run: |
+          mkdir -p root/usr/local/bin root/Library/LaunchAgents
+          install -m 755 cliperr root/usr/local/bin/
+          install -m 644 packaging/macos/io.github.gac3k.cliperr.plist root/Library/LaunchAgents/
+          pkgbuild --root root \
+            --scripts packaging/macos/scripts \
+            --identifier io.github.gac3k.cliperr \
+            --version "$VERSION" \
+            --install-location / \
+            cliperr-macos.pkg
 
-      - uses: actions/upload-artifact@v7
-        with:
-          name: cliperr-${{ matrix.name }}
-          path: cliperr-${{ matrix.name }}.tar.gz
-
-  release:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          merge-multiple: true
-
-      - run: sha256sum cliperr-*.tar.gz > sha256sums.txt
-
-      - name: Publish
+      - name: Upload to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "$GITHUB_REF_NAME" \
-            --generate-notes \
-            cliperr-*.tar.gz sha256sums.txt
+        run: gh release upload "v$VERSION" --clobber cliperr-macos.pkg
