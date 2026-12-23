@@ -18,7 +18,8 @@
 }:
 rustPlatform.buildRustPackage {
   pname = "cliperr";
-  version = "0.1.0";
+  # Cargo.toml is the one place to bump it; see "Releasing" in the README.
+  version = (lib.importTOML ./Cargo.toml).package.version;
 
   src = lib.fileset.toSource {
     root = ./.;
